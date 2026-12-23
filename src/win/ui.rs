@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetSysColor, GetSysColorBrush,
-    GetTextExtentPoint32W, RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetTextColor, COLOR_BTNFACE,
-    DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, HFONT, LOGPIXELSX, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, GetSysColor,
+    GetSysColorBrush, GetTextExtentPoint32W, MonitorFromWindow, RedrawWindow, ReleaseDC, SelectObject,
+    SetBkColor, SetTextColor, COLOR_BTNFACE, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, HFONT, LOGPIXELSX,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -429,17 +430,15 @@ impl Ui {
             MoveWindow(refresh, x, self.px(10), refresh_width, self.px(25), 1);
             let ontop_x = x - self.px(8) - self.ontop_width();
             MoveWindow(self.ontop.get(), ontop_x, self.px(12), self.ontop_width(), self.px(21), 1);
-            let mut rect = RECT { left: 0, top: 0, right: width, bottom: height };
-            AdjustWindowRectEx(&mut rect, GetWindowLongW(self.main, GWL_STYLE) as u32, 0, 0);
-            SetWindowPos(
-                self.main,
-                null_mut(),
-                0,
-                0,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let (outer_width, outer_height) = self.outer_size(width, height);
+            // grown past the bottom of the screen: move up
+            let work = self.work_area();
+            let mut now = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(self.main, &mut now);
+            let top = now.top.min(work.bottom - outer_height).max(work.top);
+            let stay = if top == now.top { SWP_NOMOVE } else { 0 };
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | stay;
+            SetWindowPos(self.main, null_mut(), now.left, top, outer_width, outer_height, flags);
         }
         self.state.borrow_mut().client_width = width;
     }
@@ -480,7 +479,20 @@ impl Ui {
         }
         let height = match body {
             Body::Message(text) => self.render_message(&text),
-            Body::Panel(panel) => self.render_panel(&panel.items),
+            Body::Panel(panel) => {
+                let height = self.render_panel(&panel.items, false);
+                if height <= self.room() {
+                    height
+                } else {
+                    // large display scaling on a small screen: close up the rows
+                    for window in std::mem::take(&mut self.state.borrow_mut().body) {
+                        unsafe {
+                            DestroyWindow(window);
+                        }
+                    }
+                    self.render_panel(&panel.items, true)
+                }
+            }
         };
         let width = self.state.borrow().client_width;
         self.resize(width, height);
@@ -490,6 +502,31 @@ impl Ui {
                 RedrawWindow(self.main, null(), null_mut(), RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
             }
         }
+    }
+
+    /// The work area of the screen the panel is on.
+    fn work_area(&self) -> RECT {
+        unsafe {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromWindow(self.main, MONITOR_DEFAULTTONEAREST), &mut info);
+            info.rcWork
+        }
+    }
+
+    /// The window size whose inside is `width` by `height`.
+    fn outer_size(&self, width: i32, height: i32) -> (i32, i32) {
+        let mut rect = RECT { left: 0, top: 0, right: width, bottom: height };
+        unsafe {
+            AdjustWindowRectEx(&mut rect, GetWindowLongW(self.main, GWL_STYLE) as u32, 0, 0);
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    /// The tallest content that still fits on the screen.
+    fn room(&self) -> i32 {
+        let work = self.work_area();
+        work.bottom - work.top - self.outer_size(0, 0).1
     }
 
     fn body_top(&self) -> i32 {
@@ -511,8 +548,10 @@ impl Ui {
         y + line + pad
     }
 
-    fn render_panel(&self, items: &[Item]) -> i32 {
+    fn render_panel(&self, items: &[Item], compact: bool) -> i32 {
         let pad = self.px(12);
+        // vertical space, and what it shrinks to when the screen is short
+        let v = |roomy, tight| self.px(if compact { tight } else { roomy });
         let (cw, line) = self.text_size("0");
         let more_text = |open: bool| format!("{}  More settings", if open { '\u{25be}' } else { '\u{25b8}' });
         let quick_width = self.button_width("Indoor", 8);
@@ -551,7 +590,7 @@ impl Ui {
         for item in items {
             match item {
                 Item::Slider { code, label, value, max } => {
-                    let row = self.px(32);
+                    let row = v(32, 25);
                     let middle = y + (row - line) / 2;
                     controls.push(self.label(label, ID_STATIC, pad, middle, label_column, line));
                     let text = slider_text(*code, *value);
@@ -573,9 +612,9 @@ impl Ui {
                         style,
                         ID_SLIDER + i32::from(*code),
                         slider_x,
-                        y + self.px(3),
+                        y + v(3, 1),
                         slider_width,
-                        row - self.px(6),
+                        row - v(6, 2),
                     );
                     send(slider, TBM_SETRANGEMIN, 0, 0);
                     send(slider, TBM_SETRANGEMAX, 0, *max as isize);
@@ -594,7 +633,7 @@ impl Ui {
                     y += row;
                 }
                 Item::Mode { choices, names, text, standard } => {
-                    y += self.px(10);
+                    y += v(10, 3);
                     controls.push(self.label(
                         "Colour mode",
                         ID_STATIC,
@@ -625,14 +664,14 @@ impl Ui {
                     controls.push(button);
                     state.mode_choices = choices.len();
                     state.mode_extra = show_mode(combo, button, choices.len(), text, *standard);
-                    y += self.px(25 + 2);
+                    y += v(27, 26);
                 }
                 Item::Caption(text) => {
                     controls.push(self.label(text, ID_GREY, pad, y, width, line));
-                    y += line + self.px(2);
+                    y += line + v(2, 0);
                 }
                 Item::Quick => {
-                    y += self.px(10);
+                    y += v(10, 3);
                     let mut x = pad + (width - 4 * (quick_width + self.px(4))) / 2 + self.px(2);
                     for (i, (name, _)) in QUICK.iter().enumerate() {
                         controls.push(self.button(name, ID_QUICK + i as i32, x, y, quick_width));
@@ -641,7 +680,7 @@ impl Ui {
                     y += self.px(25);
                 }
                 Item::Extremes => {
-                    y += self.px(6);
+                    y += v(6, 2);
                     let mut x = pad + (width - 3 * (extra_width + self.px(4))) / 2 + self.px(2);
                     for (name, id) in [("Extra dim", ID_DIM), ("Colours 50", ID_NEUTRAL), ("Boost", ID_BOOST)]
                     {
@@ -651,13 +690,13 @@ impl Ui {
                     y += self.px(25);
                 }
                 Item::More { open } => {
-                    y += self.px(10);
+                    y += v(10, 3);
                     let text = more_text(*open);
                     controls.push(self.button(&text, ID_MORE, pad, y, self.button_width(&text, 0)));
                     y += self.px(25);
                 }
                 Item::Mute { checked } => {
-                    y += self.px(4);
+                    y += v(4, 0);
                     let style = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
                     let text = "Mute monitor audio";
                     let mute = self.control(
@@ -672,10 +711,10 @@ impl Ui {
                     );
                     send(mute, BM_SETCHECK, if *checked { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
                     controls.push(mute);
-                    y += self.px(25);
+                    y += v(25, 21);
                 }
                 Item::Presets(presets) => {
-                    y += self.px(12);
+                    y += v(12, 4);
                     let top = y;
                     let frame = self.control(
                         "BUTTON",
@@ -690,7 +729,7 @@ impl Ui {
                     controls.push(frame);
                     let left = pad + group_pad;
                     let inner = width - 2 * group_pad;
-                    y += line + self.px(6);
+                    y += line + v(6, 2);
                     let mut note = None;
                     match presets {
                         Presets::Unreadable(text) => {
@@ -705,7 +744,7 @@ impl Ui {
                                     &String::from_utf16_lossy(name),
                                     ID_PRESET + i as i32,
                                     x,
-                                    y + row * self.px(29) + self.px(2),
+                                    y + row * v(29, 26) + v(2, 0),
                                     preset_width,
                                 );
                                 unsafe {
@@ -713,7 +752,7 @@ impl Ui {
                                 }
                                 controls.push(button);
                             }
-                            y += (names.len() as i32 + 2) / 3 * self.px(29) + self.px(6);
+                            y += (names.len() as i32 + 2) / 3 * v(29, 26) + v(6, 2);
                             let save_width = self.button_width("Save current", 0);
                             let entry_width = inner - save_width - self.px(8);
                             controls.push(self.control(
@@ -733,7 +772,7 @@ impl Ui {
                                 y,
                                 save_width,
                             ));
-                            y += self.px(25 + 6);
+                            y += v(31, 27);
                             let note_width = inner.min(self.px(400));
                             let height = self.wrapped_height(text, note_width);
                             let window = self.label(text, ID_NOTE, left, y, note_width, height);
@@ -742,7 +781,7 @@ impl Ui {
                             y += height;
                         }
                     }
-                    y += self.px(9);
+                    y += v(9, 5);
                     unsafe {
                         MoveWindow(frame, pad, top, width, y - top, 1);
                     }
@@ -752,7 +791,7 @@ impl Ui {
         }
         state.body = controls;
         *self.state.borrow_mut() = state;
-        y + pad
+        y + v(12, 8)
     }
 
     fn render_mode(&self) {
