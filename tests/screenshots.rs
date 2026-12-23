@@ -104,11 +104,28 @@ fn screenshots() {
     ui.app.borrow_mut().toggle_more();
     settle(&ui);
     capture(ui.main_window(), &folder.join("3-more-settings.bmp"));
+    // the panel shrinks again: nothing of the longer one may be left behind
     ui.app.borrow_mut().toggle_more();
-    ui.app.borrow_mut().pick_monitor(1);
     settle(&ui);
-    capture(ui.main_window(), &folder.join("4-second-monitor.bmp"));
+    capture(ui.main_window(), &folder.join("4-closed-again.bmp"));
+
+    // a preset whose brightness does not take, so that the note wraps onto a second line
+    world.fake(&[json!("ignore"), json!(0), json!(16), json!(true)]);
+    world.fake(&[json!("ignore"), json!(0), json!(20), json!(true)]);
+    ui.app.borrow_mut().apply(0);
+    settle(&ui);
+    capture(ui.main_window(), &folder.join("5-did-not-take.bmp"));
+
+    // the second monitor has less to show, chosen the way a user does
+    unsafe {
+        let picker = GetDlgItem(ui.main_window(), 100);
+        SendMessageW(picker, CB_SETCURSEL, 1, 0);
+        SendMessageW(ui.main_window(), WM_COMMAND, 100 | (CBN_SELENDOK as usize) << 16, picker as isize);
+    }
+    settle(&ui);
+    capture(ui.main_window(), &folder.join("6-second-monitor.bmp"));
+
     ui.app.borrow_mut().toggle_flyout();
     settle(&ui);
-    capture(ui.flyout_window().unwrap(), &folder.join("5-popup.bmp"));
+    capture(ui.flyout_window().unwrap(), &folder.join("7-popup.bmp"));
 }

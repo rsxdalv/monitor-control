@@ -191,7 +191,9 @@ impl Ui {
         }
         register(CLASS, Some(main_proc), COLOR_BTNFACE as isize + 1);
         register(tray::CLASS_NAME, Some(tray_proc), 0);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        // No WS_CLIPCHILDREN: a group box paints no interior, so the window has to erase it, or
+        // whatever was there before the panel was rebuilt stays visible.
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let main = create(CLASS, TITLE, style, 0);
         let tray_window = create(tray::CLASS_NAME, tray::CLASS_NAME, WS_OVERLAPPED, 0);
         let ui = Box::new(Ui {
