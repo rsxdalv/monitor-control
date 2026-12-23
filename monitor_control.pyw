@@ -23,10 +23,16 @@ NAMES = {"MSI3BC6": "MSI G242L E14", "GSM59F1": "LG UltraWide"}
 PREFERRED = "MSI3BC6"
 SLIDERS = [(0x10, "Brightness"), (0x12, "Contrast"), (0x62, "Volume (monitor jack)"),
            (0x16, "Red"), (0x18, "Green"), (0x1A, "Blue")]
+TEMPERATURE, MUTE = 0x0C, 0x8D
+# under "More settings"; a monitor shows only the ones it answers
+MORE = [(0x87, "Sharpness"), (TEMPERATURE, "Colour temperature"),
+        (0x6C, "Black level red"), (0x6E, "Black level green"), (0x70, "Black level blue")]
 QUICK = [("Night", 15), ("Indoor", 45), ("Day", 80), ("Max", 100)]
 # Going past the brightness range: custom mode with these Red/Green/Blue levels
 EXTREMES = [("Extra dim", 0, 25), ("Boost", 100, 100)]  # (button, brightness, RGB level)
-PICTURE = [0x10, 0x12, 0x16, 0x18, 0x1A]  # what a saved preset holds (not volume)
+# what a saved preset holds: the first five must answer, the rest are kept if the monitor has them
+CORE = [0x10, 0x12, 0x16, 0x18, 0x1A]
+PICTURE = CORE + [0x87, 0x6C, 0x6E, 0x70]
 RGB = [0x16, 0x18, 0x1A]
 MODE = 0x14  # the monitor's own colour mode
 STANDARD = 0x05
@@ -53,7 +59,7 @@ def save_presets(presets):
 
 
 def read_values(monitor):
-    return {code: monitor.get(code) for code in [c for c, _ in SLIDERS] + [MODE]}
+    return {code: monitor.get(code) for code in [c for c, _ in SLIDERS + MORE] + [MODE, MUTE]}
 
 
 def custom_mode(monitor):
@@ -93,6 +99,7 @@ class App:
         self.scales = {}
         self.flyout = None
         self.flyout_closed = 0
+        self.show_more = False
         self.before_extreme = {}  # {hardware_id: settings to restore on "Back to standard"}
 
         root.title("Monitor Control")
@@ -154,7 +161,7 @@ class App:
     def write(self, code, value):
         monitor = self.current
         self.worker.submit(("set", code), lambda: monitor.set(code, value))
-        if code in RGB:
+        if code in RGB + [TEMPERATURE]:
             def check():
                 time.sleep(0.2)
                 mode = monitor.get(MODE)
@@ -259,7 +266,39 @@ class App:
                     ttk.Button(extra, text="Colours 50", width=12,
                                command=lambda: self.neutral(monitor)).pack(side="left", padx=2)
             row += 1
+        row = self.add_more(row, monitor, values)
         self.add_presets(row, monitor, note)
+
+    def add_more(self, row, monitor, values):
+        def toggle():
+            self.show_more = not self.show_more
+            self.build(monitor, self.values)
+
+        arrow = "\u25be" if self.show_more else "\u25b8"
+        ttk.Button(self.body, text=f"{arrow}  More settings", command=toggle).grid(
+            row=row, column=0, sticky="w", pady=(10, 0))
+        row += 1
+        if not self.show_more:
+            return row
+        for code, label in MORE:
+            if values.get(code) and values[code][1]:
+                row = self.add_slider(row, code, label, *values[code])
+        if values.get(TEMPERATURE):
+            ttk.Label(self.body, text="Colour temperature also changes the colour mode.",
+                      foreground="#555").grid(row=row, column=0, columnspan=3, sticky="w")
+            row += 1
+        if values.get(MUTE):
+            muted = tk.BooleanVar(value=values[MUTE][0] == 1)
+
+            def mute():
+                reply = (1 if muted.get() else 2, values[MUTE][1])
+                self.values[MUTE] = reply
+                self.write(MUTE, reply[0])
+
+            ttk.Checkbutton(self.body, text="Mute monitor audio", variable=muted, command=mute).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=4)
+            row += 1
+        return row
 
     def add_presets(self, row, monitor, note):
         box = ttk.LabelFrame(self.body, text="My presets", padding=8)
@@ -304,12 +343,12 @@ class App:
             mode = values[MODE]
 
             def done():
-                if not all(current.values()):
+                if not all(current[code] for code in CORE):
                     self.build(monitor, values, "The monitor did not answer, so nothing was saved.")
                     return
                 presets = load_presets()
                 presets.setdefault(monitor.hardware_id, {})[name] = {
-                    "values": {str(code): reply[0] for code, reply in current.items()},
+                    "values": {str(code): reply[0] for code, reply in current.items() if reply},
                     "mode": mode[0] if mode else None}
                 save_presets(presets)
                 self.build(monitor, values, f"Saved '{name}'.")
@@ -336,7 +375,7 @@ class App:
                 time.sleep(0.05)
             time.sleep(0.5)
             values = read_values(monitor)
-            missed = [label for code, label in SLIDERS
+            missed = [label for code, label in SLIDERS + MORE
                       if code in wanted and (not values[code] or values[code][0] != wanted[code])]
             if saved_mode is not None and (not values[MODE] or values[MODE][0] != saved_mode):
                 missed.append("colour mode")
@@ -357,13 +396,14 @@ class App:
 
     def add_slider(self, row, code, label, value, top):
         ttk.Label(self.body, text=label).grid(row=row, column=0, sticky="w", pady=4)
-        shown = ttk.Label(self.body, text=str(value), width=4, anchor="e")
+        text = (lambda v: f"{3000 + 50 * v} K") if code == TEMPERATURE else str
+        shown = ttk.Label(self.body, text=text(value), width=7, anchor="e")
         shown.grid(row=row, column=2)
         last = [value]
 
         def moved(raw):
             new = round(float(raw))
-            shown["text"] = str(new)
+            shown["text"] = text(new)
             if new != last[0]:
                 last[0] = new
                 self.values[code] = (new, top)
