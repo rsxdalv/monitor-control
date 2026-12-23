@@ -67,11 +67,13 @@ fn msi() -> serde_json::Value {
 
 #[cfg(windows)]
 mod windows {
+    use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use monitor_control::app::{Body, Item};
     use monitor_control::win::{tray, Ui};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     use super::*;
@@ -99,9 +101,111 @@ mod windows {
         })
     }
 
+    /// Fails the whole run if a dialog or menu is left waiting for a person.
+    fn watchdog(what: &'static str) -> Sender<()> {
+        let (done, waiting) = channel();
+        std::thread::spawn(move || {
+            if waiting.recv_timeout(Duration::from_secs(20)) == Err(RecvTimeoutError::Timeout) {
+                eprintln!("timed out in {what}");
+                std::process::exit(1);
+            }
+        });
+        done
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// Presses `button` in the dialog with this title, once it appears.
+    fn press_in_dialog(title: &'static str, button: i32) -> JoinHandle<()> {
+        std::thread::spawn(move || loop {
+            let dialog = unsafe { FindWindowW(wide("#32770").as_ptr(), wide(title).as_ptr()) };
+            if !dialog.is_null() {
+                unsafe { PostMessageW(dialog, WM_COMMAND, button as usize, 0) };
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        })
+    }
+
+    fn settle(ui: &Ui) {
+        loop {
+            let shared = ui.app.borrow().shared.clone();
+            while shared.work_one() {}
+            if !shared.has_events() {
+                break;
+            }
+            ui.app.borrow_mut().pump();
+            ui.sync();
+        }
+        ui.sync();
+        ui.pump_messages();
+    }
+
+    /// The parts the other tests replace or never open: the yes/no dialogs and the tray's menu.
+    fn dialogs_menu_and_quit() {
+        let store = scratch("windows-dialogs").join(FILE_NAME);
+        let preset = r#"{"values": {"16": 30}, "mode": null}"#;
+        let file = format!(r#"{{"MSI3BC6": {{"keep": {preset}, "gone": {preset}}}}}"#);
+        std::fs::write(&store, &file).unwrap();
+        let read = || std::fs::read_to_string(&store).unwrap();
+        let ui = Ui::new(Arc::new(World::new(&msi())), store.clone(), None);
+        ui.show();
+        settle(&ui);
+
+        let right_click = |preset: i32| {
+            let button = unsafe { GetDlgItem(ui.main_window(), 1000 + preset) };
+            assert!(!button.is_null());
+            unsafe { SendMessageW(button, WM_RBUTTONUP, 0, 0) };
+            ui.pump_messages(); // the dialog is open inside this call
+            settle(&ui);
+        };
+        let done = watchdog("the delete dialog");
+        let press = press_in_dialog("Delete preset", IDNO);
+        right_click(1);
+        press.join().unwrap();
+        assert_eq!(read(), file, "No leaves the file alone");
+        let press = press_in_dialog("Delete preset", IDYES);
+        right_click(1);
+        press.join().unwrap();
+        assert!(read().contains("\"keep\"") && !read().contains("\"gone\""));
+        done.send(()).unwrap();
+
+        let done = watchdog("the replace dialog");
+        let press = press_in_dialog("Replace preset", IDYES);
+        unsafe {
+            let entry = GetDlgItem(ui.main_window(), 350);
+            SetWindowTextW(entry, wide("keep").as_ptr());
+            SendMessageW(GetDlgItem(ui.main_window(), 351), BM_CLICK, 0, 0);
+        }
+        press.join().unwrap();
+        settle(&ui);
+        assert!(read().contains("\"16\": 70"), "replaced with the current brightness");
+        done.send(()).unwrap();
+
+        // the menu reads the keys posted to it
+        let choose = |downs: usize| unsafe {
+            let tray_window = ui.tray_window();
+            for _ in 0..downs {
+                PostMessageW(tray_window, WM_KEYDOWN, VK_DOWN as usize, 0);
+            }
+            PostMessageW(tray_window, WM_KEYDOWN, VK_RETURN as usize, 0);
+            SendMessageW(tray_window, tray::WM_TRAY, 1, WM_RBUTTONUP as isize);
+        };
+        let done = watchdog("the tray menu");
+        unsafe { SendMessageW(ui.main_window(), WM_CLOSE, 0, 0) };
+        choose(1); // Open Monitor Control
+        settle(&ui);
+        assert!(unsafe { IsWindowVisible(ui.main_window()) } != 0);
+        choose(2); // Quit
+        ui.run(); // returns only because Quit ended the message loop
+        done.send(()).unwrap();
+    }
+
     /// One test, because the single-instance window is shared by the whole machine.
     #[test]
-    fn worker_thread_single_instance_keys_and_focus() {
+    fn worker_thread_single_instance_keys_focus_dialogs_and_menu() {
         assert!(!tray::show_running_instance(), "another copy of the app is running");
         let store = scratch("windows-behaviour").join(FILE_NAME);
         let world = Arc::new(World::new(&msi()));
@@ -157,5 +261,8 @@ mod windows {
         ui.app.borrow_mut().slider_moved(0x10, 33);
         pump_until(&ui, "the write", || world.trace().contains("set 100 10 33"));
         assert_eq!(slider(&ui, 0x10), Some(33));
+
+        drop(ui);
+        dialogs_menu_and_quit();
     }
 }
