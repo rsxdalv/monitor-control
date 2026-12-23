@@ -1,0 +1,98 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # a branch of this repository is already built by its push
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Record the Python app's behaviour
+        run: python tests/reference/generate.py target/reference
+
+      - name: Format and lint
+        run: |
+          rustup show
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --release --locked --all-targets -- -D warnings
+
+      - name: Test (equivalence with Python, real windows)
+        env:
+          MC_REFERENCE_DIR: ${{ github.workspace }}/target/reference
+          MC_REQUIRE_REFERENCE: "1"
+          MC_SCREENSHOTS: ${{ github.workspace }}/target/screenshots
+        # one at a time: the tests share the desktop
+        run: cargo test --release --locked -- --test-threads=1 --nocapture
+
+      - name: Build the release .exe
+        run: cargo build --release --locked
+
+      - name: Check and try the .exe
+        run: |
+          python .github/scripts/check_imports.py target/release/MonitorControl.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python .github/scripts/smoke.py target/release/MonitorControl.exe
+
+      - name: Hash
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/MonitorControl.exe dist/
+          $hash = (Get-FileHash dist/MonitorControl.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  MonitorControl.exe" | Out-File dist/MonitorControl.exe.sha256 -Encoding ascii
+          $size = (Get-Item dist/MonitorControl.exe).Length
+          "size $size bytes, sha256 $hash"
+          "MonitorControl.exe: $size bytes, SHA-256 ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MonitorControl
+          path: dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshots
+          path: target/screenshots/
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: MonitorControl
+      - name: Publish a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v0.1.0-pre.${{ github.run_number }}
+        run: |
+          size=$(stat -c %s MonitorControl.exe)
+          notes="Built by GitHub Actions from $GITHUB_SHA ($GITHUB_REF_NAME).
+
+          MonitorControl.exe: $size bytes
+          SHA-256: \`$(cut -d' ' -f1 MonitorControl.exe.sha256)\`
+
+          Not code signed, so Windows SmartScreen may warn on first run."
+          gh release create "$TAG" MonitorControl.exe MonitorControl.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "$TAG" --notes "$notes"
